@@ -1144,36 +1144,72 @@ fn typeless(format: u32) -> bool {
 fn zero_textures(list: &HostList, read: &Read) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static CLEARED: AtomicU64 = AtomicU64::new(0);
-    let mut first = read.textures.clone();
-    let mut then = Vec::with_capacity(read.zeroed.len());
-    for &i in &read.zeroed {
-        let t = read.textures[i];
-        first[i].layout[1] = LAYOUT_RENDER_TARGET;
-        first[i].access[1] = ACCESS_RENDER_TARGET;
-        first[i].sync[1] = SYNC_RENDER_TARGET;
-        then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, t.sync[1]],
-            access: [ACCESS_RENDER_TARGET, t.access[1]],
-            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
-            resource: t.resource,
-            sub: t.sub,
-            flags: 0,
-        });
+    // The global barriers go with the first batch, as they went before the
+    // textures' in the call.
+    let mut globals = &read.kept[..];
+    for step in zero_steps(&read.textures, &read.zeroed) {
+        match step {
+            ZeroStep::Barriers(batch) => {
+                record(&list.list7, globals, &batch);
+                globals = &[];
+            }
+            ZeroStep::Clear(i) => {
+                let t = &read.textures[i];
+                // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+                let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                clear_range(&list.list7, texture, t.sub);
+            }
+        }
     }
-    record(&list.list7, &read.kept, &first);
-    for &i in &read.zeroed {
-        let t = &read.textures[i];
-        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
-        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-        clear_range(&list.list7, texture, t.sub);
-    }
-    record(&list.list7, &[], &then);
     if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
         tracing::info!(
             "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
              discard leaves it (said once)"
         );
     }
+}
+
+/// A step of [`zero_textures`]: a batch of texture barriers to record, or
+/// the clear of the entry at this place of the call's textures.
+enum ZeroStep {
+    Barriers(Vec<Texture>),
+    Clear(usize),
+}
+
+/// The order [`zero_textures`] records a call's `textures` in, with the
+/// entries at `zeroed` (ascending) cleared: the entries up to a picked one,
+/// the picked one sent to RENDER_TARGET; its clear; then its barrier from
+/// RENDER_TARGET to the layout the title named, before any later entry of
+/// the call. A later entry for the same subresource (a discard into
+/// SHADER_RESOURCE, then on to COPY_SOURCE in the same call) so finds it in
+/// the layout the title left it in, as D3D12's barrier order wants.
+fn zero_steps(textures: &[Texture], zeroed: &[usize]) -> Vec<ZeroStep> {
+    let mut steps = Vec::with_capacity(zeroed.len() * 3 + 1);
+    let mut from = 0;
+    for &i in zeroed {
+        let t = textures[i];
+        let mut batch = textures[from..=i].to_vec();
+        if let Some(last) = batch.last_mut() {
+            last.layout[1] = LAYOUT_RENDER_TARGET;
+            last.access[1] = ACCESS_RENDER_TARGET;
+            last.sync[1] = SYNC_RENDER_TARGET;
+        }
+        steps.push(ZeroStep::Barriers(batch));
+        steps.push(ZeroStep::Clear(i));
+        steps.push(ZeroStep::Barriers(vec![Texture {
+            sync: [SYNC_RENDER_TARGET, t.sync[1]],
+            access: [ACCESS_RENDER_TARGET, t.access[1]],
+            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+            resource: t.resource,
+            sub: t.sub,
+            flags: 0,
+        }]));
+        from = i + 1;
+    }
+    if from < textures.len() {
+        steps.push(ZeroStep::Barriers(textures[from..].to_vec()));
+    }
+    steps
 }
 
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
@@ -1829,6 +1865,50 @@ mod tests {
         // Mips 1-2 of slices 0-2, and a range cut to the texture's.
         assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
         assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
+
+    /// A discard into SHADER_RESOURCE that is cleared, followed in the same
+    /// call by the same subresource's barrier on to COPY_SOURCE: the clear
+    /// and the way back from RENDER_TARGET come before the later barrier,
+    /// which so starts from the layout the title left the texture in.
+    #[test]
+    fn a_cleared_entry_is_back_in_its_layout_before_the_calls_next_entry() {
+        let entry = |resource: usize, layout: [u32; 2], flags: u32| Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout,
+            resource: resource as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags,
+        };
+        let u = LAYOUT_UNDEFINED;
+        let textures = [
+            entry(1, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], 0),
+            entry(2, [u, LAYOUT_SHADER_RESOURCE], 1),
+            entry(2, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE], 0),
+        ];
+        let steps = zero_steps(&textures, &[1]);
+        let layouts: Vec<_> = steps
+            .iter()
+            .map(|s| match s {
+                ZeroStep::Barriers(b) => Some(b.iter().map(|t| (t.resource as usize, t.layout)).collect::<Vec<_>>()),
+                ZeroStep::Clear(i) => {
+                    assert_eq!(*i, 1);
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            layouts,
+            [
+                Some(vec![(1, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]), (2, [u, LAYOUT_RENDER_TARGET])]),
+                None,
+                Some(vec![(2, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE])]),
+                Some(vec![(2, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE])]),
+            ]
+        );
+        // Nothing picked: the call as it came, one batch.
+        assert!(matches!(&zero_steps(&textures, &[])[..], [ZeroStep::Barriers(b)] if b.len() == 3));
     }
 
     /// Only an entry that discards a texture straight
