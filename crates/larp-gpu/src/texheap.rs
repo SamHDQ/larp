@@ -62,8 +62,12 @@ unsafe extern "C" {
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// such heaps. Half the allocator's own default (64 MB): a heap goes back
+/// to the system only once it is empty, so on 8 GB cards smaller heaps
+/// leave less card memory held by heaps that keep a few textures, and the
+/// one empty heap a pool keeps is smaller. Larger textures get a heap of
+/// their own of their exact size.
+pub(crate) const BLOCK: u64 = 32 << 20;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
