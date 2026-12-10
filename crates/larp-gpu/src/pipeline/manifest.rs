@@ -16,12 +16,19 @@
 //! passed over by the manifest still has its blob checked on disk
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! One file per identity, `warm-manifest-v1-<identity>.bin` beside the blobs
+//! (the identity's first 8 bytes in hex, [`file_for`]): switching between
+//! builds that share the blobs, such as an official one and one's own, keeps
+//! each build's entries, so going back to a build needs no new describing.
+//! The [`KEEP`] files saved last are kept, the others removed at a save
+//! ([`prune`]). The file of one identity is [`MAGIC`], the identity (32
+//! bytes), then records of 32 bytes: the title pipeline's key and its blob's
+//! name, 16 bytes each (both are 32 hex digits). A torn last record is
+//! ignored; of two records of one key the later wins. It is written whole,
+//! to a temporary name renamed over it, by whoever saves the list of
+//! creations (`super::blobs::save_created`), when something changed. The
+//! single file of earlier builds, `warm-manifest-v1.bin` ([`LEGACY`]), is
+//! still read when it is this identity's and its own file is not there yet.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -37,7 +44,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
+/// The single file earlier builds kept, whatever their identity.
+const LEGACY: &str = "warm-manifest-v1.bin";
+/// The start and end of a file of one identity's name ([`file_for`]).
+const PREFIX: &str = "warm-manifest-v1-";
+const SUFFIX: &str = ".bin";
+/// How many identities' files are kept (the latest saved).
+const KEEP: usize = 8;
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -164,13 +177,19 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let path = dir.join(file_for(&identity));
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), "not this build's after all, replaced at the next save"),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // An earlier build's single file, if it is this identity's.
+            match std::fs::read(dir.join(LEGACY)).ok().and_then(|bytes| decode(&bytes, &identity)) {
+                Some(entries) => (entries, "this build's, from the single file of earlier builds"),
+                None => (Entries::new(), "none for this build"),
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
             (Entries::new(), "unreadable")
@@ -275,6 +294,9 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            if let Some(dir) = loaded.path.parent() {
+                prune(dir, &loaded.path, KEEP);
+            }
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -286,6 +308,38 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         Err(e) => {
             state(loaded).dirty = true;
             Some(Err(e))
+        }
+    }
+}
+
+/// The name of `identity`'s file: [`PREFIX`], its first 8 bytes in hex, [`SUFFIX`].
+fn file_for(identity: &[u8; IDENTITY]) -> String {
+    let mut name = String::from(PREFIX);
+    for b in &identity[..8] {
+        name.push_str(&format!("{b:02x}"));
+    }
+    name.push_str(SUFFIX);
+    name
+}
+
+/// Removes all but the `keep` files of one identity in `dir` saved last;
+/// `current` (this run's) is always kept. Neither [`LEGACY`] nor a temporary
+/// file is one of them. A file that cannot be removed is left.
+fn prune(dir: &Path, current: &Path, keep: usize) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = read
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(PREFIX) && name.ends_with(SUFFIX) && name.len() == PREFIX.len() + 16 + SUFFIX.len()
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for (_, path) in files.into_iter().skip(keep.max(1)) {
+        if path != current && std::fs::remove_file(&path).is_ok() {
+            tracing::debug!(path = %path.display(), "pipeline warm manifest: an older build's file removed");
         }
     }
 }
@@ -763,11 +817,48 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
+        let path = dir.join(file_for(&identity));
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each identity has its own file, so switching builds keeps both
+    /// manifests; only the latest [`KEEP`] are kept, never this run's, and
+    /// neither the earlier builds' single file nor a temporary one is touched.
+    #[test]
+    fn each_build_keeps_its_own_file_and_old_ones_are_pruned() {
+        let (a, b) = ([1u8; IDENTITY], [2u8; IDENTITY]);
+        assert_ne!(file_for(&a), file_for(&b));
+        assert_eq!(file_for(&a), "warm-manifest-v1-0101010101010101.bin");
+        assert_ne!(file_for(&a), LEGACY);
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-manifest-prune-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mut paths = Vec::new();
+        for n in 0..5u8 {
+            let identity = [n + 10; IDENTITY];
+            let path = dir.join(file_for(&identity));
+            std::fs::write(&path, encode(&identity, vec![(name(n), name(n + 1))])).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(base + std::time::Duration::from_secs(u64::from(n) * 60)).unwrap();
+            paths.push((identity, path));
+        }
+        std::fs::write(dir.join(LEGACY), b"earlier builds").unwrap();
+        std::fs::write(dir.join("warm-manifest-v1.123.tmp"), b"being written").unwrap();
+        // This run's file is the oldest: kept anyway.
+        prune(&dir, &paths[0].1, 2);
+        let left: Vec<bool> = paths.iter().map(|(_, p)| p.exists()).collect();
+        assert_eq!(left, [true, false, false, true, true], "the two latest and this run's");
+        assert!(dir.join(LEGACY).exists() && dir.join("warm-manifest-v1.123.tmp").exists());
+        // A kept file still reads as its identity's, not another's.
+        let bytes = std::fs::read(&paths[4].1).unwrap();
+        assert!(decode(&bytes, &paths[4].0).is_some());
+        assert!(decode(&bytes, &paths[3].0).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
